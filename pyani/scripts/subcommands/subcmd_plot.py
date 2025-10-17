@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# (c) The James Hutton Institute 2017-2019
+# (c) University of Strathclyde 2019-2020
+# Author: Leighton Pritchard
+#
+# Contact:
+# leighton.pritchard@strath.ac.uk
+#
+# Leighton Pritchard,
+# Strathclyde Institute for Pharmacy and Biomedical Sciences,
+# 161 Cathedral Street,
+# Glasgow,
+# G4 0RE
+# Scotland,
+# UK
+#
+# The MIT License
+#
+# Copyright (c) 2017-2019 The James Hutton Institute
+# Copyright (c) 2019-2020 University of Strathclyde
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
+"""Provides the plot subcommand for pyani."""
+
+import logging
+import os
+
+from argparse import Namespace
+from pathlib import Path
+from typing import Dict, List
+
+import matplotlib.pyplot as plt
+import pandas as pd
+
+from pyani import pyani_config, pyani_orm, pyani_graphics
+from pyani.pyani_tools import termcolor, MatrixData
+
+
+# Distribution dictionary of matrix graphics methods
+GMETHODS = {"mpl": pyani_graphics.mpl.heatmap, "seaborn": pyani_graphics.sns.heatmap}
+# Distribution dictionary of distribution graphics methods
+DISTMETHODS = {
+    "mpl": pyani_graphics.mpl.distribution,
+    "seaborn": pyani_graphics.sns.distribution,
+}
+
+
+def subcmd_plot(args: Namespace) -> int:
+    """Produce graphical output for an analysis.
+
+    :param args:  Namespace of command-line arguments
+
+    This is graphical output for representing the ANI analysis results, and
+    takes the form of a heatmap, or heatmap with dendrogram.
+    """
+    logger = logging.getLogger(__name__)
+
+    # Announce what's going on to the user
+    logger.info(termcolor("Generating graphical output for analyses", "red"))
+    logger.info("Writing output to: %s", args.outdir)
+    os.makedirs(args.outdir, exist_ok=True)
+    logger.info("Rendering method: %s", args.method)
+
+    # Connect to database session
+    logger.debug("Activating session for database: %s", args.dbpath)
+    session = pyani_orm.get_session(args.dbpath)
+
+    # Parse output formats
+    outfmts = args.formats.split(",")
+    logger.debug("Requested output formats: %s", outfmts)
+
+    # Work on each run:
+    run_ids = [int(run) for run in args.run_id.split(",")]
+    logger.debug("Generating graphics for runs: %s", run_ids)
+    for run_id in run_ids:
+        write_run_heatmaps(run_id, session, outfmts, args)
+
+    return 0
+
+
+def write_run_heatmaps(
+    run_id: int, session, outfmts: List[str], args: Namespace
+) -> None:
+    """Write all heatmaps for a specified run to file.
+
+    :param run_id:  int, run identifier in database session
+    :param session:  Session, active SQLite session
+    :param outfmts:  list of output format types
+    :param args:  Namespace, command line arguments
+    """
+    logger = logging.getLogger(__name__)
+
+    # Get results matrices for the run
+    logger.debug("Retrieving results matrices for run %s", run_id)
+    results = (
+        session.query(pyani_orm.Run).filter(pyani_orm.Run.run_id == args.run_id).first()
+    )
+    result_label_dict = pyani_orm.get_matrix_labels_for_run(session, args.run_id)
+    result_class_dict = pyani_orm.get_matrix_classes_for_run(session, args.run_id)
+
+    # Write heatmap for each results matrix
+    for matdata in [
+        MatrixData(*_)
+        for _ in [
+            ("identity", pd.read_json(results.df_identity), {}),
+            ("coverage", pd.read_json(results.df_coverage), {}),
+            ("aln_lengths", pd.read_json(results.df_alnlength), {}),
+            ("sim_errors", pd.read_json(results.df_simerrors), {}),
+            ("hadamard", pd.read_json(results.df_hadamard), {}),
+        ]
+    ]:
+        write_heatmap(
+            run_id, matdata, result_label_dict, result_class_dict, outfmts, args
+        )
+        write_distribution(run_id, matdata, outfmts, args)
+
+
+def write_distribution(
+    run_id: int, matdata: MatrixData, outfmts: List[str], args: Namespace,
+) -> None:
+    """Write distribution plots for each matrix type.
+
+    :param run_id:  int, run_id for this run
+    :param matdata:  MatrixData object for this distribution plot
+    :param args:  Namespace for command-line arguments
+    :param outfmts:  list of output formats for files
+    """
+    logger = logging.getLogger(__name__)
+
+    logger.info("Writing distribution plot for %s matrix", matdata.name)
+    for fmt in outfmts:
+        outfname = Path(args.outdir) / f"distribution_{matdata.name}_run{run_id}.{fmt}"
+        logger.debug("\tWriting graphics to %s", outfname)
+        DISTMETHODS[args.method](
+            matdata.data,
+            outfname,
+            matdata.name,
+            title=f"matrix_{matdata.name}_run{run_id}",
+        )
+
+
+def write_heatmap(
+    run_id: int,
+    matdata: MatrixData,
+    result_labels: Dict,
+    result_classes: Dict,
+    outfmts: List[str],
+    args: Namespace,
+) -> None:
+    """Write a single heatmap for a pyani run.
+
+    :param run_id:  int, run_id for this run
+    :param matdata:  MatrixData object for this heatmap
+    :param result_labels:  dict of result labels
+    :param result_classes: dict of result classes
+    :param args:  Namespace for command-line arguments
+    :param outfmts:  list of output formats for files
+    """
+    logger = logging.getLogger(__name__)
+
+    logger.info("Writing %s matrix heatmaps", matdata.name)
+    cmap = pyani_config.get_colormap(matdata.data, matdata.name)
+    for fmt in outfmts:
+        outfname = Path(args.outdir) / f"matrix_{matdata.name}_run{run_id}.{fmt}"
+        logger.debug("\tWriting graphics to %s", outfname)
+        params = pyani_graphics.Params(cmap, result_labels, result_classes)
+        # Draw heatmap
+        GMETHODS[args.method](
+            matdata.data,
+            outfname,
+            title=f"matrix_{matdata.name}_run{run_id}",
+            params=params,
+        )
+
+    # Be tidy with matplotlib caches
+    plt.close("all")
